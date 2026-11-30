@@ -82,7 +82,7 @@ struct NativeUsageScreen: View {
     }
 
     var body: some View {
-        List {
+        OpenClawPageList {
             if self.connected {
                 if self.tab == .limits, self.agentID == nil {
                     NativeUsagePlanLimits(
@@ -100,7 +100,6 @@ struct NativeUsageScreen: View {
                 } description: { Text("Connect to OpenClaw to see usage.").font(OpenClawType.body) }
             }
         }
-        .listStyle(.insetGrouped)
         .tint(Color.primary)
         .navigationTitle(self.agentID.map { self.names.agent($0) } ?? String(localized: "Usage"))
         .safeAreaBar(edge: .top) {
