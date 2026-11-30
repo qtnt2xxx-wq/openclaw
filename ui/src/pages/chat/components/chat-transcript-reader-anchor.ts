@@ -89,9 +89,6 @@ export class TranscriptReaderAnchor {
   readonly handleFocusOut = (event: FocusEvent): void => {
     this.focusedRowKey = focusedTranscriptRowKey(this.host.scrollElement, event.relatedTarget);
   };
-  // Last laid-out row heights. A new row starts from its virtual size: the flow placed the rows
-  // below it as though it had that size.
-  private readonly heights = new WeakMap<Element, number>();
   // Rows laid out in the flow at the last resize delivery: the content the reader has seen. A
   // prepared row is measured outside the flow, so joining it reveals new content too.
   private readonly laidOut = new WeakSet<Element>();
@@ -133,7 +130,7 @@ export class TranscriptReaderAnchor {
           return false;
         }
       }
-      const height = row && this.heights.get(row);
+      const height = row && this.host.layout.rowHeights.get(row);
       return (
         row?.isConnected === true &&
         height !== undefined &&
@@ -233,12 +230,12 @@ export class TranscriptReaderAnchor {
       if (!key || (box ? !box.inlineSize : !row.offsetWidth)) {
         continue;
       }
-      const first = !this.heights.has(row);
+      const first = !this.host.layout.rowHeights.has(row);
       const previous =
-        this.heights.get(row) ??
+        this.host.layout.rowHeights.get(row) ??
         virtualizer.itemSizeCache.get(key) ??
         virtualizer.options.estimateSize(virtualizer.indexFromElement(row));
-      this.heights.set(row, height);
+      this.host.layout.rowHeights.set(row, height);
       if (row.dataset.preparedRow === "true") {
         continue;
       }
@@ -289,7 +286,7 @@ export class TranscriptReaderAnchor {
       const row = virtualizer.elementsCache.get(item.key);
       if (row?.dataset.preparedRow === "true") {
         this.laidOut.delete(row);
-      } else if (row && this.heights.has(row)) {
+      } else if (row && this.host.layout.rowHeights.has(row)) {
         this.laidOut.add(row);
       }
     }
@@ -369,7 +366,7 @@ export class TranscriptReaderAnchor {
     // A scroll event can run after this frame's content change and before its resize delivery;
     // keep the record of the layout that change started from. After a delivery, a further
     // change already laid out leaves no layout to record.
-    const delivered = row && this.heights.get(row);
+    const delivered = row && this.host.layout.rowHeights.get(row);
     const pending =
       row !== undefined &&
       delivered !== undefined &&
@@ -457,7 +454,10 @@ export class TranscriptReaderAnchor {
       const row = instance.elementsCache.get(item.key);
       if (row) {
         // Restoration accounts for this measurement, not other rows in its later delivery.
-        this.heights.set(row, (instance.itemSizeCache.get(item.key) ?? item.size) + delta);
+        this.host.layout.rowHeights.set(
+          row,
+          (instance.itemSizeCache.get(item.key) ?? item.size) + delta,
+        );
       }
     }
     // An estimated initial end is not a native scroll target.
@@ -568,7 +568,9 @@ export class TranscriptReaderAnchor {
       // measurement without scroll adjustment lands sizes without consulting landSize.
       if (
         row?.isConnected !== true ||
-        Math.abs((virtualizer.itemSizeCache.get(key) ?? -1) - (this.heights.get(row) ?? 0)) < 0.5
+        Math.abs(
+          (virtualizer.itemSizeCache.get(key) ?? -1) - (this.host.layout.rowHeights.get(row) ?? 0),
+        ) < 0.5
       ) {
         this.landedShift += applied;
         this.unlanded.delete(key);

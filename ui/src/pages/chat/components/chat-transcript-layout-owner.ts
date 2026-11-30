@@ -39,6 +39,8 @@ export function unscaledBorderBox(element: HTMLElement, style = getComputedStyle
 
 /** The native scroll range changes only at these viewport and content writes. */
 export class TranscriptLayoutOwner {
+  // Latest native row sizes, shared by reader anchoring and deferred virtual measurements.
+  readonly rowHeights = new WeakMap<Element, number>();
   ready = false;
   private initialSubmission = false;
   /** Row-column offset held back from scrollTop while native scrolling is running. */
@@ -137,7 +139,7 @@ export class TranscriptLayoutOwner {
   }
 
   readonly measureRow: typeof measureTranscriptRow = (element, entry, instance) => {
-    const size = measureTranscriptRow(element, entry, instance);
+    const size = measureTranscriptRow(element, entry, instance, this.rowHeights);
     return Math.max(size, this.rowMinimum(instance.indexFromElement(element)));
   };
 

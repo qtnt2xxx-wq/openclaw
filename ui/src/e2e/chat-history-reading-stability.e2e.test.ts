@@ -301,16 +301,45 @@ suite.define(() => {
             };
           };
           const boundaries = [{ stage: "measurement-entry", geometry: snapshot() }];
-          const tops = () =>
-            new Map(
-              [...element.querySelectorAll<HTMLElement>(".chat-bubble[data-message-id]")].map(
-                (bubble) => [bubble.dataset.messageId!, bubble.getBoundingClientRect().top],
-              ),
+          const composer = pane.querySelector(".agent-chat__composer-shell");
+          const paintedTops = () => {
+            const viewport = element.getBoundingClientRect();
+            const bottom = Math.min(
+              viewport.bottom,
+              composer?.getBoundingClientRect().top ?? Infinity,
             );
-          const readerTop = element.getBoundingClientRect().top;
+            const tops = new Map<string, { top: number; bubble: HTMLElement }>();
+            for (const bubble of element.querySelectorAll<HTMLElement>(
+              ".chat-bubble[data-message-id]",
+            )) {
+              if (
+                !bubble.checkVisibility({
+                  contentVisibilityAuto: true,
+                  opacityProperty: true,
+                  visibilityProperty: true,
+                })
+              ) {
+                continue;
+              }
+              const rect = bubble.getBoundingClientRect();
+              const row = bubble.closest<HTMLElement>(".chat-virtual-row")!;
+              const box = row.getBoundingClientRect();
+              // A forecast row can paint while inert, but only inside its measured slot.
+              const rowBottom = row.style.clip.startsWith("rect")
+                ? Math.min(box.bottom, box.top + Number(row.dataset.rowSize))
+                : box.bottom;
+              if (
+                Math.min(rect.right, viewport.right) > Math.max(rect.left, viewport.left) &&
+                Math.min(rect.bottom, rowBottom, bottom) > Math.max(rect.top, box.top, viewport.top)
+              ) {
+                tops.set(bubble.dataset.messageId!, { top: rect.top, bubble });
+              }
+            }
+            return tops;
+          };
           const residuals: number[] = [];
           const samples = [];
-          let previous = tops();
+          let previous = paintedTops();
           for (let frame = 0; frame < 240 && element.scrollTop > 0; frame++) {
             const before = element.scrollTop;
             const requested = before - 24;
@@ -320,19 +349,24 @@ suite.define(() => {
             // Resize delivery corrects layout after animation callbacks; read the painted frame.
             await nextFrame();
             await wait(0);
-            const current = tops();
-            // Follow the first message whose top was visible in the previous frame.
-            const watched = [...previous]
-              .filter(([id, top]) => top >= readerTop && current.has(id))
-              .toSorted((left, right) => left[1] - right[1])[0];
-            residuals.push(
-              watched ? Math.abs(current.get(watched[0])! - watched[1] - readerDelta) : 0,
-            );
-            const watchedBubble = watched
-              ? [...element.querySelectorAll<HTMLElement>(".chat-bubble[data-message-id]")].find(
-                  (bubble) => bubble.dataset.messageId === watched[0],
-                )
-              : undefined;
+            const current = paintedTops();
+            let watched:
+              | { bubble: HTMLElement; previous: number; top: number; residual: number }
+              | undefined;
+            for (const [id, { top, bubble }] of current) {
+              const prior = previous.get(id)?.top;
+              if (prior === undefined) {
+                continue;
+              }
+              const residual = Math.abs(top - prior - readerDelta);
+              if (!watched || residual > watched.residual) {
+                watched = { bubble, previous: prior, top, residual };
+              }
+            }
+            if (watched) {
+              residuals.push(watched.residual);
+            }
+            const watchedBubble = watched?.bubble;
             const fixtureIndex = /(?:Question|Answer) (\d+)[?.]/.exec(
               watchedBubble?.textContent ?? "",
             );
@@ -343,9 +377,9 @@ suite.define(() => {
               immediate,
               painted: element.scrollTop,
               readerDelta,
-              watchedPreviousTop: watched?.[1] ?? null,
-              watchedPaintedTop: watched ? current.get(watched[0])! : null,
-              residual: residuals.at(-1)!,
+              watchedPreviousTop: watched?.previous ?? null,
+              watchedPaintedTop: watched?.top ?? null,
+              residual: watched?.residual ?? null,
               watchedFixtureIndex: fixtureIndex ? Number(fixtureIndex[1]) : null,
               watchedVirtualRowIndex: numeric(
                 watchedBubble?.closest<HTMLElement>(".chat-virtual-row")?.dataset.index,
@@ -365,7 +399,10 @@ suite.define(() => {
           JSON.stringify({ engine, width, ...frames.diagnostic }),
         );
         expect(frames.count).toBe(LOADED);
-        expect(frames.residuals.length).toBeGreaterThan(200);
+        expect(
+          frames.residuals.length,
+          "frame pairs with a message painted in both",
+        ).toBeGreaterThan(200);
         expect(
           frames.residuals.filter((residual) => residual > 2),
           "visible messages must only move with the reader",
