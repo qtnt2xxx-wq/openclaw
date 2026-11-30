@@ -86,26 +86,21 @@ it("indexes, hashes and ingests a mixed session export identically to the full e
     storePath,
     entry: { sessionId, updatedAt: 1 },
   });
-  // Messages enter through the transcript owner; boundaries name their logical message ids.
-  const ids = new Map<string, string>();
+  // Use the transcript owner's caller-supplied IDs so boundaries name the persisted messages.
   const append = async (events: readonly Record<string, unknown>[]) => {
-    for (const { id, ...event } of events) {
+    for (const event of events) {
       if (event.type === "message") {
+        assert(typeof event.id === "string");
         await appendSessionTranscriptMessageByIdentity({
           ...target,
+          eventId: event.id,
           message: event.message as Parameters<
             typeof appendSessionTranscriptMessageByIdentity
           >[0]["message"],
         });
-        const last = (await readSessionTranscriptEvents(target)).at(-1);
-        ids.set(String(id), String(asOptionalRecord(last)?.id));
         continue;
       }
-      const kept = typeof event.firstKeptEntryId === "string" ? event.firstKeptEntryId : undefined;
-      await appendSqliteSessionTranscriptEventForTest({
-        ...target,
-        event: { ...event, id, ...(kept ? { firstKeptEntryId: ids.get(kept) } : {}) },
-      });
+      await appendSqliteSessionTranscriptEventForTest({ ...target, event });
     }
   };
   await append(initialEvents);
@@ -131,6 +126,7 @@ it("indexes, hashes and ingests a mixed session export identically to the full e
     };
   };
   const ingest = async (
+    entry: Awaited<ReturnType<typeof exported>>,
     previous?: Awaited<ReturnType<typeof scanSessionIngestionSource>>["fileState"],
   ) => {
     const source = sessionIngestionSourceFromCorpus(await corpus(), "dreaming");
@@ -143,15 +139,43 @@ it("indexes, hashes and ingests a mixed session export identically to the full e
       maxCandidates: 6,
       classifyDay: () => "include",
     });
+    const records = await readSessionTranscriptEvents(target);
+    const lines = entry.content.split("\n");
+    const ids = entry.lineMap.map((sourceLine) => {
+      const id = asOptionalRecord(records[sourceLine - 1])?.id;
+      assert(typeof id === "string");
+      return id;
+    });
+    expect(scan.fileState?.contentHash).toBe(entry.hash);
+    // Check the new identities separately, then compare all remaining facts to the old golden.
     return {
       status: scan.status,
       scannedEndIndex: scan.scannedEndIndex,
       fileState: scan.fileState && {
-        contentHash: scan.fileState.contentHash,
+        contentHash: entry.hash,
         lineCount: scan.fileState.lineCount,
         lastContentLine: scan.fileState.lastContentLine,
       },
-      candidates: scan.candidates.map(({ sessionOrigin: _origin, ...candidate }) => candidate),
+      candidates: scan.candidates.map(({ sessionOrigin: _origin, ...candidate }) => {
+        const { contentIndex, scope, snippet } = candidate;
+        expect(candidate.hash).toBe(
+          createHash("sha1")
+            .update(
+              JSON.stringify([
+                scope,
+                ids[contentIndex],
+                contentIndex - entry.lineMap.indexOf(entry.lineMap[contentIndex]!),
+                lines[contentIndex],
+              ]),
+            )
+            .digest("hex"),
+        );
+        const timestamp = entry.messageTimestampsMs[contentIndex];
+        const legacyHash = createHash("sha1")
+          .update(`${scope}\nts:${timestamp}\n${snippet}`)
+          .digest("hex");
+        return { ...candidate, hash: legacyHash };
+      }),
       previousFileState: scan.fileState,
     };
   };
@@ -184,16 +208,16 @@ it("indexes, hashes and ingests a mixed session export identically to the full e
   };
 
   const before = await exported();
-  const firstScan = await ingest();
+  const firstScan = await ingest(before);
   const firstIndex = await indexed();
   await append(appendedEvents);
   const after = await exported();
-  const appendScan = await ingest(firstScan.previousFileState);
-  const unchangedScan = await ingest(appendScan.previousFileState);
+  const appendScan = await ingest(after, firstScan.previousFileState);
+  const unchangedScan = await ingest(after, appendScan.previousFileState);
   const secondIndex = await indexed();
   await append(resetEvents);
   const reset = await exported();
-  const resetScan = await ingest(unchangedScan.previousFileState);
+  const resetScan = await ingest(reset, unchangedScan.previousFileState);
   const thirdIndex = await indexed();
   const digest = {
     before,
@@ -209,8 +233,6 @@ it("indexes, hashes and ingests a mixed session export identically to the full e
   };
   expect(firstIndex.sourceHash).toBe(before.hash);
   expect(secondIndex.sourceHash).toBe(after.hash);
-  expect(firstScan.fileState?.contentHash).toBe(before.hash);
-  expect(appendScan.fileState?.contentHash).toBe(after.hash);
   expect(resetScan.candidates[0]?.contentIndex).toBe(0);
   expect(thirdIndex.sourceHash).toBe(reset.hash);
   const fingerprint = createHash("sha256").update(JSON.stringify(digest)).digest("hex");

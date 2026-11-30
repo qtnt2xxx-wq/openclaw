@@ -31,19 +31,60 @@ type SessionBackfillBaseline = {
   agentId: string;
 };
 
+export async function readBackfillPositions(workspaceDir: string) {
+  const entries = await readMemoryCoreWorkspaceEntries<
+    SessionBackfillRewindBatch | SessionBackfillBaseline
+  >({
+    namespace: SESSION_BACKFILL_REWIND_NAMESPACE,
+    workspaceDir,
+  });
+  const positions = new Map<string, SessionBackfillRewindCandidate[]>();
+  for (const { value } of entries) {
+    if (!isSessionBackfillRewindBatch(value)) {
+      continue;
+    }
+    for (const entry of value.candidates.filter(isSessionBackfillRewindCandidate)) {
+      const receipts = positions.get(entry.hash) ?? [];
+      receipts.push(entry);
+      positions.set(entry.hash, receipts);
+    }
+  }
+  return positions;
+}
+
 export async function recordSessionBackfillRewindBatch(params: {
   workspaceDir: string;
   candidates: SessionBackfillRewindCandidate[];
+  readPositions: () => ReturnType<typeof readBackfillPositions>;
+  copies: Array<
+    Omit<SessionBackfillRewindCandidate, "scope"> & { alias?: { scope: string; hash: string } }
+  >;
 }): Promise<void> {
-  if (params.candidates.length === 0) {
+  const candidates = params.candidates;
+  if (params.copies.length > 0) {
+    // The seen cache is shared with live ingestion. Only a prior backfill journal
+    // entry owns a hash and may reopen a late copy when that backfill is rolled back.
+    const positions = await params.readPositions();
+    const owned = new Map(candidates.map(({ hash, scope }) => [hash, scope]));
+    for (const { alias, ...copy } of params.copies) {
+      const scope = owned.get(copy.hash) ?? positions.get(copy.hash)?.[0]?.scope;
+      if (scope) {
+        candidates.push({ ...copy, scope });
+        if (alias) {
+          candidates.push({ ...copy, ...alias });
+        }
+      }
+    }
+  }
+  if (candidates.length === 0) {
     return;
   }
-  const key = createHash("sha256").update(JSON.stringify(params.candidates)).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify(candidates)).digest("hex");
   await writeMemoryCoreWorkspaceEntry<SessionBackfillRewindBatch>({
     namespace: SESSION_BACKFILL_REWIND_NAMESPACE,
     workspaceDir: params.workspaceDir,
     key,
-    value: { version: 1, candidates: params.candidates },
+    value: { version: 1, candidates },
   });
 }
 

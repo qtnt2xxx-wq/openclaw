@@ -26,6 +26,7 @@ import {
 } from "./session-backfill-drain.js";
 import {
   markSessionBackfillRewindBaseline,
+  readBackfillPositions,
   recordSessionBackfillRewindBatch,
   resetSessionBackfillIngestionState,
   rewindSessionBackfillIngestionState,
@@ -43,6 +44,8 @@ import {
   sessionExclusionReasons,
   sessionIngestionSourceFromCorpus,
   trimTrackedSessionScopes,
+  type RecoveredSessionEntry,
+  type TrackedSessionOffset,
   type SessionIngestionCandidate,
   type SessionIngestionSource,
   type SessionAdmissionPolicy,
@@ -74,6 +77,10 @@ type SessionBackfillScan = {
   revision: string;
   fileState: SessionIngestionFileState;
   endIndex: number;
+  trackedOffsets?: Map<string, TrackedSessionOffset>;
+  scope: string;
+  releaseScope: string;
+  legacyEntries?: Map<string, RecoveredSessionEntry>;
   // Priority follows timestamps; the durable consumption cursor follows transcript order.
   byTime: Map<string, SessionIngestionCandidate>;
   byLine: Map<string, number>;
@@ -154,20 +161,22 @@ function compareSessionBackfillCandidates(
 async function collectSessionBackfillCandidates(params: {
   sources: SessionIngestionSource[];
   files: Record<string, SessionIngestionFileState>;
+  readPositions: () => ReturnType<typeof readBackfillPositions>;
   seenMessages: Record<string, string[]>;
   from?: string;
   to?: string;
   timezone?: string;
   drain?: SessionBackfillDrain;
 }) {
-  const candidates: SessionIngestionCandidate[] = [];
+  const candidates = new Map<string, SessionIngestionCandidate>();
+  const priorEntries = new Set<string>();
   const scans = new Map<string, SessionBackfillScan>();
   const perFileCap = resolveSessionIngestionFileCap(params.sources.length);
 
   for (const source of params.sources) {
     const sourceKey = JSON.stringify([source.stateKey, source.absolutePath]);
-    const revision = JSON.stringify([source.contentRevision, source.buildOptions, source.scope]);
     const checkpoint = params.files[source.stateKey];
+    const revision = JSON.stringify([source.contentRevision, source.buildOptions, source.scope]);
     let pending = params.drain?.scans?.get(sourceKey);
     if (
       !pending ||
@@ -182,6 +191,10 @@ async function collectSessionBackfillCandidates(params: {
         seenMessages: params.seenMessages,
         timezone: params.timezone,
         verifyContent: true,
+        releaseAliases: true,
+        // An unchanged release checkpoint is the opportunity to recover its IDs,
+        // even if no archive exists yet. After a restore or append that evidence is gone.
+        readBackfillPositions: params.readPositions,
         classifyDay: (day) =>
           (params.from === undefined || day >= params.from) &&
           (params.to === undefined || day <= params.to)
@@ -200,8 +213,12 @@ async function collectSessionBackfillCandidates(params: {
       );
       pending = {
         stateKey: source.stateKey,
+        scope: source.scope,
+        releaseScope: source.releaseScope ?? source.scope,
         revision,
         fileState: scan.fileState,
+        trackedOffsets: scan.trackedOffsets,
+        legacyEntries: scan.legacyEntries,
         endIndex: Math.min(scan.scannedEndIndex, scan.progressBlockIndex ?? Infinity),
         byLine,
         byTime: new Map(
@@ -212,15 +229,38 @@ async function collectSessionBackfillCandidates(params: {
       };
     }
     scans.set(sourceKey, pending);
+    for (const hash of pending.legacyEntries?.keys() ?? []) {
+      priorEntries.add(hash);
+    }
+  }
+  for (const pending of scans.values()) {
+    if (priorEntries.size > 0) {
+      for (const [hash, candidate] of pending.byTime) {
+        if (!priorEntries.has(hash)) {
+          continue;
+        }
+        pending.byTime.delete(hash);
+        pending.byLine.delete(hash);
+        const offsets = (pending.trackedOffsets ??= new Map());
+        if (candidate.contentIndex < (offsets.get(hash)?.contentIndex ?? Infinity)) {
+          offsets.set(hash, {
+            contentIndex: candidate.contentIndex,
+            releaseHash: candidate.releaseHash,
+          });
+        }
+      }
+    }
     let count = 0;
-    for (const candidate of pending.byTime.values()) {
-      candidates.push(candidate);
+    for (const [key, candidate] of pending.byTime) {
+      if (!candidates.has(key)) {
+        candidates.set(key, candidate);
+      }
       if (++count === perFileCap) {
         break;
       }
     }
   }
-  const selected = candidates
+  const selected = [...candidates.values()]
     .toSorted(compareSessionBackfillCandidates)
     .slice(0, SESSION_INGESTION_MAX_MESSAGES_PER_SWEEP);
   const byDay = new Map<string, SessionIngestionCandidate[]>();
@@ -462,9 +502,12 @@ async function executeSessionBackfillBatchCore(
     archiveFiles: params.archiveFiles ?? [],
     admissionPolicy: resolveAdmissionPolicy(params.pluginConfig),
   });
+  let positions: ReturnType<typeof readBackfillPositions> | undefined;
+  const readPositions = () => (positions ??= readBackfillPositions(workspaceDir));
   const collected = await collectSessionBackfillCandidates({
     sources,
     files: state.files,
+    readPositions,
     seenMessages: state.seenMessages,
     drain,
     ...(from !== undefined ? { from } : {}),
@@ -477,21 +520,79 @@ async function executeSessionBackfillBatchCore(
     .map((day) => ({ day, candidates: collected.byDay.get(day) ?? [] }));
   const days = selectedDays.map((entry) => summarizeDay(entry.day, entry.candidates));
   const candidateCount = days.reduce((sum, day) => sum + day.candidateCount, 0);
-  const selectedHashes = selectedDays.flatMap((day) =>
+  const selectedKeys = selectedDays.flatMap((day) =>
     day.candidates.map((candidate) => candidate.hash),
   );
+  const owned: Array<
+    Pick<SessionIngestionCandidate, "scope" | "stateKey" | "contentIndex" | "hash">
+  > = [];
+  const additions = new Map<string, Set<string>>();
+  const track = (scope: string, hash: string) => {
+    const hashes = additions.get(scope) ?? new Set<string>();
+    hashes.add(hash);
+    additions.set(scope, hashes);
+  };
+  const copies: Parameters<typeof recordSessionBackfillRewindBatch>[0]["copies"] = [];
   const nextFiles = { ...state.files };
   let hasMore = false;
   for (const scan of collected.scans.values()) {
-    for (const hash of selectedHashes) {
-      scan.byTime.delete(hash);
-      scan.byLine.delete(hash);
+    const consumed: SessionIngestionCandidate[] = [];
+    for (const key of selectedKeys) {
+      const candidate = scan.byTime.get(key);
+      if (candidate) {
+        consumed.push(candidate);
+        scan.byTime.delete(key);
+        scan.byLine.delete(key);
+      }
     }
     hasMore ||= scan.byTime.size > 0;
     scan.fileState = {
       ...scan.fileState,
       lastContentLine: Math.min(scan.endIndex, scan.byLine.values().next().value ?? Infinity),
     };
+    for (const { scope, stateKey, contentIndex, hash, releaseHash } of consumed) {
+      owned.push({ scope, stateKey, contentIndex, hash });
+      track(scope, hash);
+      // The old reader revisits noncontiguous selections above the committed cursor.
+      // Never take ownership of a compatibility hash which already belongs to live ingestion.
+      if (
+        releaseHash &&
+        contentIndex >= scan.fileState.lastContentLine &&
+        !state.seenMessages[scan.releaseScope]?.includes(releaseHash)
+      ) {
+        owned.push({ scope: scan.releaseScope, stateKey, contentIndex, hash: releaseHash });
+        track(scan.releaseScope, releaseHash);
+      }
+    }
+    for (const [hash, recovered] of scan.legacyEntries ?? []) {
+      if (state.seenMessages[scan.scope]?.includes(hash)) {
+        continue;
+      }
+      track(scan.scope, hash);
+      if (recovered.backfillOwned) {
+        owned.push({
+          scope: scan.scope,
+          stateKey: scan.stateKey,
+          contentIndex: recovered.contentIndex,
+          hash,
+        });
+      }
+    }
+    for (const [hash, { contentIndex, releaseHash }] of scan.trackedOffsets ?? []) {
+      const alias =
+        releaseHash &&
+        contentIndex >= scan.fileState.lastContentLine &&
+        !state.seenMessages[scan.releaseScope]?.includes(releaseHash)
+          ? { scope: scan.releaseScope, hash: releaseHash }
+          : undefined;
+      if (alias) {
+        track(alias.scope, alias.hash);
+      }
+      if (contentIndex < scan.fileState.lastContentLine || alias) {
+        copies.push({ stateKey: scan.stateKey, hash, contentIndex, alias });
+        scan.trackedOffsets?.delete(hash);
+      }
+    }
     nextFiles[scan.stateKey] = scan.fileState;
   }
   const continuation = { advanced: Boolean(params.apply) && candidateCount > 0, hasMore };
@@ -517,17 +618,6 @@ async function executeSessionBackfillBatchCore(
   }
 
   if (params.apply) {
-    await recordSessionBackfillRewindBatch({
-      workspaceDir,
-      candidates: selectedDays.flatMap((day) =>
-        day.candidates.map((candidate) => ({
-          contentIndex: candidate.contentIndex,
-          hash: candidate.hash,
-          scope: candidate.scope,
-          stateKey: candidate.stateKey,
-        })),
-      ),
-    });
     if (selectedDays.length > 0) {
       stagedEntries = await applySessionBackfillDays({
         workspaceDir,
@@ -536,17 +626,19 @@ async function executeSessionBackfillBatchCore(
         ...(params.timezone !== undefined ? { timezone: params.timezone } : {}),
       });
     }
+    // Only completed staging proves a revision was ingested. Reserve its rewind
+    // offsets before advancing the shared seen hashes and file checkpoints.
+    await recordSessionBackfillRewindBatch({
+      workspaceDir,
+      candidates: owned,
+      copies,
+      readPositions,
+    });
     const nextSeenMessages = { ...state.seenMessages };
-    for (const { candidates } of selectedDays) {
-      const hashesByScope = new Map<string, string[]>();
-      for (const candidate of candidates) {
-        const hashes = hashesByScope.get(candidate.scope) ?? [];
-        hashes.push(candidate.hash);
-        hashesByScope.set(candidate.scope, hashes);
-      }
-      for (const [scope, hashes] of hashesByScope) {
-        nextSeenMessages[scope] = mergeTrackedMessageHashes(nextSeenMessages[scope] ?? [], hashes);
-      }
+    for (const [scope, hashes] of additions) {
+      nextSeenMessages[scope] = mergeTrackedMessageHashes(nextSeenMessages[scope] ?? [], [
+        ...hashes,
+      ]);
     }
     await writeSessionIngestionState(workspaceDir, {
       ...state,

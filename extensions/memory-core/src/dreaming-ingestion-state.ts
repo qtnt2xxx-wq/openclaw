@@ -66,6 +66,8 @@ export type SessionIngestionFileState = {
   size: number;
   /** Canonical hash of the full exported snapshot described by lineCount. */
   contentHash: string;
+  /** Ordered entry IDs for that same snapshot; older readers may drop this witness. */
+  entryIdsHash?: string;
   lineCount: number;
   /** Consumption cursor within that snapshot; it may trail lineCount. */
   lastContentLine: number;
@@ -159,6 +161,9 @@ export async function readSessionIngestionState(
       asNonNegativeFiniteNumber(Math.floor(Number(file.lastContentLine))) ?? 0;
     return {
       contentHash: typeof file.contentHash === "string" ? file.contentHash.trim() : "",
+      ...(typeof file.entryIdsHash === "string" && /^[A-Za-z0-9_-]{43}$/u.test(file.entryIdsHash)
+        ? { entryIdsHash: file.entryIdsHash }
+        : {}),
       lineCount,
       lastContentLine: Math.min(lineCount, lastContentLine),
       ...(typeof file.excludedReason === "string" && file.excludedReason.trim()

@@ -9,6 +9,7 @@ import { expect } from "vitest";
 import type { readShortTermRecallEntries } from "./short-term-promotion.js";
 
 type TranscriptMessage = {
+  id?: string;
   role: "assistant" | "tool" | "user";
   content: string;
   timestamp: string;
@@ -27,7 +28,7 @@ export async function writeTranscript(filePath: string, messages: TranscriptMess
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const records = messages.map((message, index) => ({
     type: "message",
-    id: `message-${index}`,
+    id: message.id ?? `message-${index}`,
     timestamp: message.timestamp,
     message: transcriptMessage(message),
   }));
@@ -55,10 +56,12 @@ export async function seedCanonicalTranscript(
     await appendSessionTranscriptMessageByIdentity({
       ...session,
       sessionId,
+      eventId: message.id,
       message: transcriptMessage(message),
     });
   }
   await upsertSessionEntry({ ...session, entry });
+  return { ...session, sessionId };
 }
 
 export function hashStagedContent(entries: Awaited<ReturnType<typeof readShortTermRecallEntries>>) {

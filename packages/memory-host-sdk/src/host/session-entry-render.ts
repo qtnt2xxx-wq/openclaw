@@ -297,6 +297,7 @@ export async function renderSessionEntry(
     (page ??= {
       startLine: nextLine,
       lines: [],
+      ...(opts.includeEntryIds ? { entryIds: [] } : {}),
       lineMap: [],
       messageTimestampsMs: [],
       lineProvenance: [],
@@ -384,6 +385,9 @@ export async function renderSessionEntry(
       nextLine = 0;
       if (page) {
         page.lines.length = 0;
+        if (page.entryIds) {
+          page.entryIds.length = 0;
+        }
         page.lineMap.length = 0;
         page.messageTimestampsMs.length = 0;
         page.lineProvenance.length = 0;
@@ -452,6 +456,10 @@ export async function renderSessionEntry(
     }
     const label = message.role === "user" ? "User" : "Assistant";
     const renderedLines = renderSessionExportLines(label, text);
+    const entryId =
+      opts.includeEntryIds && typeof candidate.id === "string" && candidate.id.trim()
+        ? candidate.id
+        : undefined;
     const facts = {
       sourceLine: jsonlIdx + 1,
       timestampMs,
@@ -468,11 +476,12 @@ export async function renderSessionEntry(
     for (const line of renderedLines) {
       const current = openPage();
       current.lines.push(line);
+      current.entryIds?.push(entryId ?? null);
       current.lineMap.push(facts.sourceLine);
       current.messageTimestampsMs.push(timestampMs);
       current.lineProvenance.push(facts.provenance);
       nextLine++;
-      pageChars += line.length + SESSION_ENTRY_PAGE_LINE_OVERHEAD_CHARS;
+      pageChars += line.length + (entryId?.length ?? 0) + SESSION_ENTRY_PAGE_LINE_OVERHEAD_CHARS;
       await flushPage(false);
     }
   }

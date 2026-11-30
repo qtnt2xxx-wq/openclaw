@@ -89,6 +89,8 @@ export type SessionFileState = Pick<
 export type SessionEntryPage = {
   startLine: number;
   lines: string[];
+  /** With includeEntryIds, the transcript record ID for each line, or null if absent. */
+  entryIds?: (string | null)[];
   /** 1-indexed JSONL source line per exported line. */
   lineMap: number[];
   /** Epoch ms per exported line; 0 means unknown timestamp. */
@@ -121,6 +123,8 @@ export type SessionEntryStream = {
 export type { SessionEntrySnapshot } from "./openclaw-runtime-session.js";
 
 export type BuildSessionEntryOptions = {
+  /** Include transcript record IDs alongside the exported lines; hashes retain their ordinary format. */
+  includeEntryIds?: boolean;
   /** Optional preclassification from a caller-managed dreaming transcript lookup. */
   generatedByDreamingNarrative?: boolean;
   /** Optional preclassification from a caller-managed cron transcript lookup. */

@@ -24,6 +24,7 @@ import {
   listSessionTranscriptCorpusEntriesForAgent,
   parseCanonicalSessionSyncTargetFromPath,
   statSessionEntry,
+  streamSessionEntry,
   type SessionFileEntry,
 } from "./session-files.js";
 
@@ -254,9 +255,10 @@ it("rejects arbitrary deprecated transcript path hints", () => {
 });
 
 describe("buildSessionEntry", () => {
-  it("preserves the persisted export hash for wrapped Unicode messages", async () => {
+  it("streams record IDs without changing the persisted export or prefix hash", async () => {
     const records = Array.from({ length: 4 }, (_, index) => ({
       type: "message",
+      id: index % 2 === 0 ? `id-${index}` : undefined,
       timestamp: "2026-09-01T00:00:00Z",
       message: {
         role: index % 2 ? "assistant" : "user",
@@ -265,13 +267,38 @@ describe("buildSessionEntry", () => {
       },
     }));
     const filePath = writeRecords("hash-contract.jsonl", records);
-    const entry = await buildEntry(filePath, {
+    const options = {
       generatedByCronRun: false,
       generatedByDreamingNarrative: false,
-      sessionKind: "interactive",
-    });
+      sessionKind: "interactive" as const,
+    };
+    const entry = await buildEntry(filePath, options);
     expect(entry.lineMap).toEqual([1, 1, 2, 2, 3, 3, 4, 4]);
     expect(entry.hash).toBe("c0c681f57b6caea32f1a6baee132322c0dbc6f93e75656725fe3ef7158f195ae");
+    const stream = async (firstId: string) => {
+      const ids: (string | null)[] = [];
+      const snapshot = await streamSessionEntry(
+        filePath,
+        { ...options, includeEntryIds: true },
+        {
+          prefixLineCount: 1,
+          onPage(page) {
+            ids.push(...(page.entryIds ?? []));
+          },
+        },
+      );
+      expect(ids).toEqual([firstId, firstId, null, null, "id-2", "id-2", null, null]);
+      assert(snapshot?.prefixHash);
+      return snapshot;
+    };
+    const before = await stream("id-0");
+    records[0]!.id = "id-x";
+    writeRecords("hash-contract.jsonl", records);
+    const after = await stream("id-x");
+    expect(before.hash).toBe(entry.hash);
+    expect(after.hash).toBe(entry.hash);
+    expect(after.prefixHash).toBe(before.prefixHash);
+    expect((await buildEntry(filePath, options)).hash).toBe(entry.hash);
   });
 
   it("indexes usage-counted reset/deleted archives but still skips bak and checkpoint artifacts", async () => {

@@ -597,8 +597,33 @@ openclaw memory session-backfill --agent <id> --rollback [--json]
 The command reads the selected agent's session store, including
 retained SQLite transcript identities from session rotation. It uses the same
 tracked message hashes and per-run caps as live session ingestion, so repeated
-`--apply` runs skip already ingested messages. Owner and agent lines from the
-session store are eligible; tool output, web or non-owner input, and turns
+`--apply` runs skip already ingested messages. When a restored SQLite transcript
+and a retained deletion or reset archive contain the same entry, a backfill
+receipt prevents a second copy even after the entry leaves the recent-message
+cache. A live-only entry has no such receipt: its first archive copy can replay
+if it arrives after eviction. Separate entries with the same text and timestamp
+remain separate in the daily corpus when their IDs are known. Correcting
+an entry's text stages the corrected version once; it does not erase the earlier
+corpus line.
+
+Live ingestion and backfill save one digest of the ordered entry IDs with the
+source checkpoint. On append, matching IDs and rendered content let both readers
+resume at the consumed line, even if a live entry has left the recent cache. A
+date-limited apply does not reopen an already consumed day. The digest is not
+a backfill receipt: it does not give backfill ownership of a live entry on rollback.
+Older readers ignore the optional field; the released content checksum is unchanged.
+
+OpenClaw 2026.11.12 did not save staged entry IDs. Applying backfill while its
+original transcript is still unchanged lets OpenClaw record those IDs without
+appending the messages again. If the transcript already grew or was restored,
+matching text at an old position does not prove it is the same entry. Backfill
+keeps possibly new entries. This can replay an old message once, including
+after an ordinary append; repeating the apply does not replay it again. A
+replacement that reproduces every saved legacy field, including size and
+mutation time, is indistinguishable from the unchanged original until an
+ID digest has been recorded.
+
+Owner and agent lines from the session store are eligible; tool output, web or non-owner input, and turns
 without trustworthy owner provenance are excluded. Foreign archive files have
 no authenticated owner-provenance contract, so their embedded ownership fields
 remain untrusted and cannot be staged. Sessions previously purged with
