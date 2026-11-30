@@ -315,7 +315,7 @@ export async function recoverEmbeddedRunAttempt(input: {
   const settledRunTools = input.contextRecoveryState.observeToolSettlement(
     currentAttemptReplaySafe && attempt.itemLifecycle.startedCount === 0
       ? undefined
-      : canRecoverSettledToolResults,
+      : settledEvidence.allToolsProvenSettled && !asyncActivity,
   );
   const requestedSelection = await shouldSwitchToLiveModel({
     cfg: params.config,
